@@ -6,6 +6,7 @@
 #include "FreeRTOS.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <new>
@@ -24,6 +25,80 @@ constexpr uint32_t max_source = 1024 * 1024;
 constexpr std::string_view columns = "boot\tsequence\tms\tlevel\ttruncated\ttask\tmessage\r\n";
 constexpr std::string_view error_text = "Log export unavailable. The flash could not be read, its order could not be recovered, or there was insufficient memory.\r\n";
 constexpr std::string_view gap_text = "[damaged log data]\r\n";
+constexpr size_t fat_short_name_size = 11;
+constexpr std::string_view disk_label{LOG_DISK_LABEL, sizeof(LOG_DISK_LABEL) - 1};
+constexpr std::string_view log_filename{LOG_DISK_FILENAME, sizeof(LOG_DISK_FILENAME) - 1};
+
+constexpr size_t log_dot = log_filename.find('.');
+constexpr size_t log_base_len = log_dot == std::string_view::npos ? log_filename.size() : log_dot;
+constexpr size_t log_ext_len = log_dot == std::string_view::npos ? 0 : log_filename.size() - log_dot - 1;
+
+constexpr bool valid_fat_char(char c) {
+    constexpr std::string_view forbidden = "\"*+,./:;<=>?[\\]|";
+    return c >= 0x20 && c <= 0x7e && forbidden.find(c) == std::string_view::npos;
+}
+
+constexpr bool valid_fat_label(std::string_view text) {
+    if (text.empty() || text.size() > fat_short_name_size || text.front() == ' ') return false;
+    for (char c : text) if (!valid_fat_char(c)) return false;
+    return true;
+}
+
+constexpr bool valid_fat_name(std::string_view text) {
+    for (char c : text) if (c == ' ' || (c != '.' && !valid_fat_char(c))) return false;
+    return true;
+}
+
+static_assert(valid_fat_label(disk_label), "LOG_DISK_LABEL must be valid ASCII FAT text of at most 11 characters");
+static_assert(log_base_len >= 1 && log_base_len <= 8);
+static_assert(log_ext_len <= 3);
+static_assert(log_dot == std::string_view::npos ||
+              log_filename.find('.', log_dot + 1) == std::string_view::npos);
+static_assert(valid_fat_name(log_filename), "LOG_DISK_FILENAME must use valid ASCII FAT characters without spaces");
+
+constexpr char fat_upper(char c) {
+    return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+}
+
+constexpr std::array<char, fat_short_name_size> make_fat_label() {
+    std::array<char, fat_short_name_size> field{};
+    field.fill(' ');
+    for (size_t i = 0; i < disk_label.size(); ++i) field[i] = fat_upper(disk_label[i]);
+    return field;
+}
+
+struct fat_name_t {
+    std::array<char, fat_short_name_size> field{};
+    uint8_t case_flags;
+};
+
+constexpr bool all_letters_lower(std::string_view text) {
+    bool lower = false;
+    for (char c : text) {
+        if (c >= 'A' && c <= 'Z') return false;
+        if (c >= 'a' && c <= 'z') lower = true;
+    }
+    return lower;
+}
+
+constexpr fat_name_t make_fat_name(std::string_view text) {
+    fat_name_t name{};
+    name.field.fill(' ');
+    const size_t dot = text.find('.');
+    const size_t base_len = dot == std::string_view::npos ? text.size() : dot;
+    for (size_t i = 0; i < base_len; ++i) name.field[i] = fat_upper(text[i]);
+    if (dot != std::string_view::npos) {
+        for (size_t i = 0; dot + 1 + i < text.size(); ++i)
+            name.field[8 + i] = fat_upper(text[dot + 1 + i]);
+    }
+    name.case_flags = (all_letters_lower(text.substr(0, base_len)) ? 0x08U : 0) |
+                      (dot != std::string_view::npos && all_letters_lower(text.substr(dot + 1)) ? 0x10U : 0);
+    return name;
+}
+
+constexpr auto volume_label = make_fat_label();
+constexpr auto log_name = make_fat_name(log_filename);
+constexpr auto error_name = make_fat_name("ERROR.TXT");
 
 struct position_t { uint32_t source, text; };
 
@@ -182,7 +257,7 @@ bsp_status_t read_blocks(void* ctx, uint32_t lba, uint8_t* dst, size_t blocks) {
             dst[21] = 0xf8; put16(dst + 22, fat_blocks);
             put16(dst + 24, 32); put16(dst + 26, 1);
             dst[36] = 0x80; dst[38] = 0x29; put32(dst + 39, 0x54524C47);
-            std::memcpy(dst + 43, "TROBOT LOGS", 11);
+            std::memcpy(dst + 43, volume_label.data(), volume_label.size());
             std::memcpy(dst + 54, "FAT16   ", 8);
             dst[510] = 0x55; dst[511] = 0xaa;
         } else if (lba < root_lba) {
@@ -195,11 +270,13 @@ bsp_status_t read_blocks(void* ctx, uint32_t lba, uint8_t* dst, size_t blocks) {
                 put16(dst + j * 2, value);
             }
         } else if (lba == root_lba) {
-            std::memcpy(dst, "TROBOT LOGS", 11);
+            std::memcpy(dst, volume_label.data(), volume_label.size());
             dst[11] = 0x08;
             uint8_t* entry = dst + 32;
-            std::memcpy(entry, log ? "LOG     TXT" : "ERROR   TXT", 11);
-            entry[11] = 0x01; put16(entry + 24, 0x21); put16(entry + 26, 2);
+            const auto& name = log ? log_name : error_name;
+            std::memcpy(entry, name.field.data(), name.field.size());
+            entry[11] = 0x01; entry[12] = name.case_flags;
+            put16(entry + 24, 0x21); put16(entry + 26, 2);
             put32(entry + 28, size);
         } else {
             const uint32_t offset = (lba - data_lba) * block_size;
