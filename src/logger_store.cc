@@ -50,6 +50,7 @@ bool clearing;
 std::uint32_t clear_epoch;
 StaticSemaphore_t clear_done_buffer;
 SemaphoreHandle_t clear_done;
+queued_record_t staging_record;
 
 void write_u16(std::uint8_t *data, std::uint16_t value) {
     data[0] = static_cast<std::uint8_t>(value);
@@ -116,6 +117,7 @@ bool recover_next_sequence() {
             if (ok) {
                 boot_id = 0;
                 next_sequence = 0;
+                dropped_records = 0;
             }
             state_unlock();
             (void) xSemaphoreGive(clear_done);
@@ -178,8 +180,6 @@ bool storage_init(bool write_enabled) {
 bool storage_append(level_e level, std::string_view message) {
     if (message.empty()) return false;
 
-    queued_record_t record;
-    record.data.fill(0xFF);
     const char *task_name = pcTaskGetName(nullptr);
     const std::size_t task_name_size = std::min(
         std::strlen(task_name), static_cast<std::size_t>(configMAX_TASK_NAME_LEN - 1)
@@ -188,13 +188,22 @@ bool storage_append(level_e level, std::string_view message) {
     const std::size_t message_size = std::min(message.size(), max_message_size);
     const std::size_t payload_size = task_name_size + message_size;
     const std::size_t total_size = (record_header_size + payload_size + 3U) & ~std::size_t {3U};
+    const std::uint32_t now_ms = bsp_time_get_ms();
 
+    state_lock();
+    if (!storage_ready || clearing) {
+        state_unlock();
+        return false;
+    }
+    auto &record = staging_record;
     std::memcpy(record.data.data(), "LOG1", 4);
     record.data[4] = record_version;
     record.data[5] = static_cast<std::uint8_t>(level);
     write_u16(record.data.data() + 6, message_size < message.size() ? 1U : 0U);
     write_u32(record.data.data() + 8, static_cast<std::uint32_t>(total_size));
-    write_u32(record.data.data() + 20, bsp_time_get_ms());
+    write_u32(record.data.data() + 12, next_sequence);
+    write_u32(record.data.data() + 16, boot_id);
+    write_u32(record.data.data() + 20, now_ms);
     write_u16(record.data.data() + 24, static_cast<std::uint16_t>(payload_size));
     record.data[26] = static_cast<std::uint8_t>(task_name_size);
     record.data[27] = 0;
@@ -202,13 +211,9 @@ bool storage_append(level_e level, std::string_view message) {
     std::memcpy(
         record.data.data() + record_header_size + task_name_size, message.data(), message_size
     );
-    state_lock();
-    if (!storage_ready || clearing) {
-        state_unlock();
-        return false;
+    for (std::size_t i = record_header_size + payload_size; i < total_size; ++i) {
+        record.data[i] = 0xFF;
     }
-    write_u32(record.data.data() + 12, next_sequence);
-    write_u32(record.data.data() + 16, boot_id);
     const BaseType_t queued = xQueueSend(record_queue, &record, 0);
     if (queued == pdTRUE) ++next_sequence;
     else ++dropped_records;
@@ -255,8 +260,8 @@ logger::flash::result_e logger::flash::clear() {
     ++detail::clear_epoch;
     (void) xQueueReset(detail::record_queue);
     // A zero-length record orders the erase after any write already taken by the worker.
-    detail::queued_record_t erase{};
-    (void) xQueueSend(detail::record_queue, &erase, 0);
+    detail::staging_record.data.fill(0);
+    (void) xQueueSend(detail::record_queue, &detail::staging_record, 0);
     detail::state_unlock();
     (void) xSemaphoreTake(detail::clear_done, portMAX_DELAY);
     detail::state_lock();

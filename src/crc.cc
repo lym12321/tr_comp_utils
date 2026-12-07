@@ -62,6 +62,7 @@ static constexpr uint16_t CRC16_TAB[] = {
 };
 
 uint8_t crc8::calc(const uint8_t* data, std::size_t size, uint8_t init) {
+    if (data == nullptr) return init;
     for (std::size_t i = 0; i < size; i++) {
         init = CRC8_TAB[(init ^ data[i]) & 0xff];
     }
@@ -69,6 +70,7 @@ uint8_t crc8::calc(const uint8_t* data, std::size_t size, uint8_t init) {
 }
 
 uint16_t crc16::calc(const uint8_t* data, std::size_t size, uint16_t init) {
+    if (data == nullptr) return init;
     for (std::size_t i = 0; i < size; i++) {
         init = (init >> 8 & 0xff) ^ CRC16_TAB[(init ^ data[i]) & 0xff];
     }

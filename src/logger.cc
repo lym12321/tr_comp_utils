@@ -34,7 +34,7 @@ bool logger::init_flash(level_e level) {
 }
 
 void logger::init(const bsp_serial_t port, level_e level) {
-    BSP_ASSERT(!_port_inited);
+    BSP_ASSERT(!bsp_sys_in_isr() && !_port_inited && level >= NONE && level <= INFO);
     _level = level;
     _port = port;
     _port_inited = true;
@@ -50,6 +50,7 @@ static void log_va(level_e level, const char *prefix, const char *fmt, va_list a
     constexpr size_t message_capacity = 256;
     constexpr size_t prefix_capacity = sizeof("[ERROR] <>: ") + configMAX_TASK_NAME_LEN - 1;
     char buf[message_capacity + prefix_capacity - 1];
+    static_assert(sizeof(buf) <= BSP_SERIAL_BUFFER_SIZE);
     size_t pos = 0;
     if (write_serial) {
         const int header_len = std::snprintf(
@@ -68,7 +69,7 @@ static void log_va(level_e level, const char *prefix, const char *fmt, va_list a
     }
     if (!write_serial) return;
 
-    pos = std::min(pos + message_size, message_capacity - 2);
+    pos = std::min(pos + message_size, sizeof(buf) - 1);
     buf[pos++] = '\n';
     (void) bsp_serial_send_async(_port, reinterpret_cast<const uint8_t *>(buf), pos);
 }
@@ -93,5 +94,3 @@ void logger::error(const char *fmt, ...) {
     log_va(ERROR, "ERROR", fmt, ap);
     va_end(ap);
 }
-
-

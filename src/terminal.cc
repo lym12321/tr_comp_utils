@@ -11,27 +11,37 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
-#include <unordered_map>
+#include <cstring>
 
 #include "task.h"
 
 using namespace terminal;
 
 namespace terminal {
-    static const uint8_t TERMINAL_CLEAR_ALL[]      = "\033[2J\033[1H";
-    static const uint8_t TERMINAL_CLEAR_BEHIND[]   = "\033[K";
-    struct _cmd {
-        std::function<void(const std::vector<std::string>&)> func;
-        std::string help;
+    static constexpr uint8_t TERMINAL_CLEAR_ALL[] = "\033[2J\033[1H";
+    static constexpr uint8_t TERMINAL_CLEAR_BEHIND[] = "\033[K";
+    static constexpr size_t MAX_COMMANDS = 16;
+    static constexpr size_t MAX_CMD_NAME_LEN = 24;
+    static constexpr size_t MAX_CMD_HELP_LEN = 160;
+    static constexpr size_t LINE_CAPACITY = BSP_SERIAL_BUFFER_SIZE;
+
+    struct cmd_entry_t {
+        char name[MAX_CMD_NAME_LEN];
+        char help[MAX_CMD_HELP_LEN];
+        std::function<void(const std::vector<std::string> &)> func;
     };
+
     static bsp_serial_t _port;
     static bool _inited = false;
-    static std::string _buf;
-    static std::string _mem[TERMINAL_CMD_MEM_SIZE];
-    static int mem_ptr = 0, mem_cur_ptr = 0;
+    static char _buf[LINE_CAPACITY + 1];
+    static size_t _buf_len = 0;
+    static char _mem[TERMINAL_CMD_MEM_SIZE][LINE_CAPACITY + 1];
+    static size_t _mem_len[TERMINAL_CMD_MEM_SIZE];
+    static size_t mem_ptr = 0, mem_cur_ptr = 0, mem_count = 0;
+    static bool last_was_cr = false;
 
-    static std::atomic_bool task_running { false };
-    static std::atomic_bool force_stop { false };
+    static std::atomic_bool task_running{false};
+    static std::atomic_bool force_stop{false};
     static bool rx_overflow;
     static uint32_t rx_session, edit_session;
     static bool discard_line = false;
@@ -39,15 +49,20 @@ namespace terminal {
     static uint8_t rx_bytes[BSP_SERIAL_BUFFER_SIZE];
     static uint16_t rx_head, rx_tail;
     static_assert((sizeof(rx_bytes) & (sizeof(rx_bytes) - 1)) == 0);
+
+    static cmd_entry_t cmds[MAX_COMMANDS];
+    static size_t cmd_count = 0;
 }
 
-static std::unordered_map <std::string, _cmd> cmd;
-
-static void fill_buf(const std::string &val) {
-    if (!_buf.empty()) info("\033[%uD", static_cast<unsigned>(_buf.size()));
-    send(TERMINAL_CLEAR_BEHIND, 3);
-    _buf = val;
-    if (!_buf.empty()) send(reinterpret_cast<const uint8_t *>(_buf.data()), _buf.size());
+static void fill_buf(const char *val, size_t len) {
+    if (_buf_len > 0) info("\033[%uD", static_cast<unsigned>(_buf_len));
+    send(TERMINAL_CLEAR_BEHIND, sizeof(TERMINAL_CLEAR_BEHIND) - 1);
+    _buf_len = std::min(len, LINE_CAPACITY);
+    if (_buf_len > 0) {
+        std::memcpy(_buf, val, _buf_len);
+        send(reinterpret_cast<const uint8_t *>(_buf), _buf_len);
+    }
+    _buf[_buf_len] = '\0';
 }
 
 bool terminal::running() {
@@ -56,8 +71,8 @@ bool terminal::running() {
 
 bool terminal::cancelled() { return force_stop.load(std::memory_order_relaxed); }
 
-void terminal::send(const uint8_t* data, size_t len) {
-    if (!_inited || data == nullptr || len == 0) return;
+void terminal::send(const uint8_t *data, size_t len) {
+    if (!_inited || data == nullptr || len == 0 || bsp_sys_in_isr()) return;
     if (xTaskGetCurrentTaskHandle() != terminal_task.handle()) {
         (void) bsp_serial_send_async(_port, data, len);
         return;
@@ -78,72 +93,76 @@ void terminal::send(const uint8_t* data, size_t len) {
     }
 }
 
-void terminal::info(const char* fmt, ...) {
-    if (!_inited) return;
+void terminal::info(const char *fmt, ...) {
+    if (!_inited || fmt == nullptr || bsp_sys_in_isr()) return;
     va_list ap;
     va_start(ap, fmt);
     uint8_t buf[256];
-    const int len = vsnprintf((char *) buf, sizeof(buf), fmt, ap);
+    const int len = vsnprintf(reinterpret_cast<char *>(buf), sizeof(buf), fmt, ap);
     va_end(ap);
     if (len <= 0) return;
     const size_t send_len = std::min(static_cast<size_t>(len), sizeof(buf) - 1);
     send(buf, send_len);
 }
 
-void show_prompt() {
+static void show_prompt() {
     info("%s%s@%s:%s%s%s$\e[00m ", TERMINAL_COLOR_GREEN, "fish", "stm32", TERMINAL_COLOR_BLUE, "~", TERMINAL_COLOR_GREEN);
 }
 
 static void solve(bool after_cr) {
-    if (_buf.empty()) {
+    if (_buf_len == 0) {
         show_prompt();
         return;
     }
-    std::vector <std::string> args;
-    std::string cur;
-    for (auto &c : _buf) {
-        if (c == '\r' or c == '\n') continue;
-        if (c == ' ') {
-            if (!cur.empty()) {
-                args.emplace_back(cur);
-                cur.clear();
-            }
-        } else {
-            cur.push_back(c);
-        }
+
+    std::vector<std::string> args;
+    size_t i = 0;
+    while (i < _buf_len) {
+        while (i < _buf_len && (_buf[i] == ' ' || _buf[i] == '\r' || _buf[i] == '\n')) ++i;
+        const size_t start = i;
+        while (i < _buf_len && _buf[i] != ' ' && _buf[i] != '\r' && _buf[i] != '\n') ++i;
+        if (i > start) args.emplace_back(_buf + start, i - start);
     }
-    if (!cur.empty()) args.emplace_back(cur);
 
     if (args.empty()) {
         show_prompt();
         return;
     }
 
-    if (!args.empty()) {
-        const int last_idx = (mem_cur_ptr + TERMINAL_CMD_MEM_SIZE - 1) % TERMINAL_CMD_MEM_SIZE;
-        if(_mem[last_idx] != _buf) {
-            _mem[mem_cur_ptr] = _buf;
-            mem_cur_ptr = (mem_cur_ptr + 1) % TERMINAL_CMD_MEM_SIZE;
-        }
-        mem_ptr = 0;
+    const size_t last_idx = (mem_cur_ptr + TERMINAL_CMD_MEM_SIZE - 1) % TERMINAL_CMD_MEM_SIZE;
+    if (mem_count == 0 || _mem_len[last_idx] != _buf_len || std::memcmp(_mem[last_idx], _buf, _buf_len) != 0) {
+        std::memcpy(_mem[mem_cur_ptr], _buf, _buf_len);
+        _mem[mem_cur_ptr][_buf_len] = '\0';
+        _mem_len[mem_cur_ptr] = _buf_len;
+        mem_cur_ptr = (mem_cur_ptr + 1) % TERMINAL_CMD_MEM_SIZE;
+        if (mem_count < TERMINAL_CMD_MEM_SIZE) ++mem_count;
     }
+    mem_ptr = 0;
 
     vTaskSuspendAll();
-    const auto found = cmd.find(args[0]);
-    _cmd *command = found == cmd.end() ? nullptr : &found->second;
+    const size_t count = cmd_count;
     (void) xTaskResumeAll();
+
+    const cmd_entry_t *command = nullptr;
+    for (size_t idx = 0; idx < count; ++idx) {
+        if (args[0] == cmds[idx].name) {
+            command = &cmds[idx];
+            break;
+        }
+    }
+
     if (command != nullptr) {
         const auto lock = bsp_sys_enter_critical();
         const bool current = edit_session == bsp_serial_session(_port);
         task_running = current;
         // Ctrl-C may follow Enter (or CRLF) before this task has started the command.
-        uint16_t i = rx_tail;
-        if (after_cr && i != rx_head && rx_bytes[i % sizeof(rx_bytes)] == '\n') ++i;
-        for (; current && i != rx_head; ++i) {
-            const uint8_t c = rx_bytes[i % sizeof(rx_bytes)];
+        uint16_t rx_idx = rx_tail;
+        if (after_cr && rx_idx != rx_head && rx_bytes[rx_idx % sizeof(rx_bytes)] == '\n') ++rx_idx;
+        for (; current && rx_idx != rx_head; ++rx_idx) {
+            const uint8_t c = rx_bytes[rx_idx % sizeof(rx_bytes)];
             if (c == '\r' || c == '\n') break;
             if (c == 3) {
-                rx_tail = static_cast<uint16_t>(i + 1);
+                rx_tail = static_cast<uint16_t>(rx_idx + 1);
                 force_stop = true;
                 task_running = false;
                 break;
@@ -165,9 +184,33 @@ static void solve(bool after_cr) {
     show_prompt();
 }
 
+static void handle_history_up() {
+    if (mem_ptr >= mem_count) return;
+    ++mem_ptr;
+    const size_t idx = (mem_cur_ptr + TERMINAL_CMD_MEM_SIZE - mem_ptr) % TERMINAL_CMD_MEM_SIZE;
+    fill_buf(_mem[idx], _mem_len[idx]);
+}
+
+static void handle_history_down() {
+    if (mem_ptr == 0) return;
+    --mem_ptr;
+    if (mem_ptr == 0) {
+        fill_buf("", 0);
+        return;
+    }
+    const size_t idx = (mem_cur_ptr + TERMINAL_CMD_MEM_SIZE - mem_ptr) % TERMINAL_CMD_MEM_SIZE;
+    fill_buf(_mem[idx], _mem_len[idx]);
+}
+
 static void input(char c) {
+    if (c == '\n' && last_was_cr) {
+        last_was_cr = false;
+        return;
+    }
+    last_was_cr = (c == '\r');
+
     if (discard_line) {
-        if (c == '\r' or c == '\n') {
+        if (c == '\r' || c == '\n') {
             discard_line = false;
             info("\r\ninput discarded\r\n");
             show_prompt();
@@ -179,60 +222,45 @@ static void input(char c) {
         if (!task_running) return;
         task_running = false;
         force_stop = true;
-    }
-    if (task_running) return;
-    if (c == '\r' or c == '\n') {
-        info("\r\n");
-        while (!_buf.empty() and _buf.back() == ' ') _buf.pop_back();
-        solve(c == '\r');
-        _buf.clear();
         return;
     }
-    if (c == '\b' or c == 0x7f) {
-        if (_buf.empty()) return;
+    if (task_running) return;
+    if (c == '\r' || c == '\n') {
+        info("\r\n");
+        while (_buf_len > 0 && _buf[_buf_len - 1] == ' ') --_buf_len;
+        _buf[_buf_len] = '\0';
+        solve(c == '\r');
+        _buf_len = 0;
+        _buf[0] = '\0';
+        return;
+    }
+    if (c == '\b' || c == 0x7f) {
+        if (_buf_len == 0) return;
         info("\b \b");
-        _buf.pop_back();
+        _buf[--_buf_len] = '\0';
         return;
     }
     if (c == '\t') {
         return;
     }
-    if (c >= 0x20 and c <= 0x7e) {
-        if (_buf.size() >= BSP_SERIAL_BUFFER_SIZE) {
-            _buf.clear();
+    if (c >= 0x20 && c <= 0x7e) {
+        if (_buf_len >= LINE_CAPACITY) {
+            _buf_len = 0;
+            _buf[0] = '\0';
             discard_line = true;
             return;
         }
         send(reinterpret_cast<const uint8_t *>(&c), 1);
-        _buf.push_back(c);
+        _buf[_buf_len++] = c;
+        _buf[_buf_len] = '\0';
     }
-}
-
-void recv(const uint8_t *data, size_t len) {
-    if (len == 3 and data[0] == 27 and data[1] == 91) {
-        if (data[2] == 65) {
-            mem_ptr = std::min(mem_ptr + 1,  TERMINAL_CMD_MEM_SIZE);
-            if(!_mem[(mem_cur_ptr - mem_ptr + TERMINAL_CMD_MEM_SIZE) % TERMINAL_CMD_MEM_SIZE].empty()) {
-                fill_buf(_mem[(mem_cur_ptr - mem_ptr + TERMINAL_CMD_MEM_SIZE) % TERMINAL_CMD_MEM_SIZE]);
-            } else {
-                mem_ptr --;
-            }
-        } else if (data[2] == 66) {
-            mem_ptr = std::max(mem_ptr - 1, -TERMINAL_CMD_MEM_SIZE);
-            if(!_mem[(mem_cur_ptr - mem_ptr + TERMINAL_CMD_MEM_SIZE) % TERMINAL_CMD_MEM_SIZE].empty()) {
-                fill_buf(_mem[(mem_cur_ptr - mem_ptr + TERMINAL_CMD_MEM_SIZE) % TERMINAL_CMD_MEM_SIZE]);
-            } else {
-                mem_ptr ++;
-            }
-        }
-        return;
-    }
-    for (size_t i = 0; i < len; i++) input(data[i]);
 }
 
 static void daemon(void *args) {
-    uint8_t esc_buf[3] = { };
-    size_t esc_len = 0;
+    (void) args;
+    enum class esc_state_e : uint8_t { NONE, ESC, CSI };
+    esc_state_e esc_state = esc_state_e::NONE;
+    size_t csi_param_len = 0;
 
     for (;;) {
         const auto lock = bsp_sys_enter_critical();
@@ -251,13 +279,19 @@ static void daemon(void *args) {
         bsp_sys_exit_critical(lock);
 
         if (reconnected) {
-            for (auto &line : _mem) line.clear();
-            mem_ptr = mem_cur_ptr = 0;
+            for (size_t i = 0; i < TERMINAL_CMD_MEM_SIZE; ++i) {
+                _mem_len[i] = 0;
+                _mem[i][0] = '\0';
+            }
+            mem_ptr = mem_cur_ptr = mem_count = 0;
         }
         if (reconnected || overflow) {
-            _buf.clear();
+            _buf_len = 0;
+            _buf[0] = '\0';
             discard_line = overflow;
-            esc_len = 0;
+            last_was_cr = false;
+            esc_state = esc_state_e::NONE;
+            csi_param_len = 0;
         }
         if (!available) {
             (void) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -268,18 +302,44 @@ static void daemon(void *args) {
             continue;
         }
 
-        if (esc_len > 0) {
-            esc_buf[esc_len++] = c;
-            if (esc_len == sizeof(esc_buf)) {
-                recv(esc_buf, sizeof(esc_buf));
-                esc_len = 0;
+        if (esc_state == esc_state_e::ESC) {
+            if (c == '[') {
+                esc_state = esc_state_e::CSI;
+                csi_param_len = 0;
+                continue;
             }
+            esc_state = esc_state_e::NONE;
+            if (c == 0x1b) {
+                esc_state = esc_state_e::ESC;
+                continue;
+            }
+            input(static_cast<char>(c));
             continue;
         }
 
-        if (c == 27) {
-            esc_buf[0] = c;
-            esc_len = 1;
+        if (esc_state == esc_state_e::CSI) {
+            if (c >= 0x20 && c <= 0x3f) {
+                ++csi_param_len;
+                continue;
+            }
+            esc_state = esc_state_e::NONE;
+            if (c >= 0x40 && c <= 0x7e) {
+                if (csi_param_len == 0) {
+                    if (c == 'A') handle_history_up();
+                    else if (c == 'B') handle_history_down();
+                }
+                continue;
+            }
+            if (c == 0x1b) {
+                esc_state = esc_state_e::ESC;
+                continue;
+            }
+            input(static_cast<char>(c));
+            continue;
+        }
+
+        if (c == 0x1b) {
+            esc_state = esc_state_e::ESC;
             continue;
         }
 
@@ -288,7 +348,7 @@ static void daemon(void *args) {
 }
 
 void terminal::init(const bsp_serial_t port, const int baudrate) {
-    BSP_ASSERT(!_inited);
+    BSP_ASSERT(!_inited && !bsp_sys_in_isr());
     bsp_status_t baud_status = BSP_STATUS_OK;
     if (baudrate != -1 && static_cast<unsigned>(port) < BSP_UART_DEVICE_COUNT) {
         BSP_ASSERT(baudrate > 0);
@@ -324,34 +384,49 @@ void terminal::init(const bsp_serial_t port, const int baudrate) {
     }) == BSP_STATUS_OK);
     if (baud_status != BSP_STATUS_OK) info("UART baud rate change failed.\r\n");
 
-    register_cmd("help", [](const auto &args) {
-        std::vector<const decltype(cmd)::value_type *> entries;
+    register_cmd("help", [](const auto &) {
         vTaskSuspendAll();
-        entries.reserve(cmd.size());
-        for (const auto &entry : cmd) entries.push_back(&entry);
+        const size_t count = cmd_count;
         (void) xTaskResumeAll();
-        // Insertions may rehash the table but do not invalidate its entries.
-        for (const auto *entry : entries) {
-            const auto &[name, command] = *entry;
-            if (command.help.empty())
-                info("  %-10s\r\n", name.c_str());
+        for (size_t idx = 0; idx < count; ++idx) {
+            const auto &entry = cmds[idx];
+            if (entry.help[0] == '\0')
+                info("  %-10s\r\n", entry.name);
             else
-                info("  %-10s - %s\r\n", name.c_str(), command.help.c_str());
+                info("  %-10s - %s\r\n", entry.name, entry.help);
         }
     }, "Get help information for commands");
-    register_cmd("clear", [](const auto &args) {
+    register_cmd("clear", [](const auto &) {
         send(TERMINAL_CLEAR_ALL, sizeof(TERMINAL_CLEAR_ALL) - 1);
     }, "Clear the terminal screen");
-    register_cmd("reboot", [](const auto &args) {
+    register_cmd("reboot", [](const auto &) {
         bsp_sys_reset();
     }, "reboot the system");
 
-    BSP_ASSERT(terminal_task.create(daemon, nullptr, "terminal", 1024, os::task::Priority::MEDIUM));
+    BSP_ASSERT(!terminal_task && (terminal_task = os::task::create(daemon, nullptr, "terminal", 1024, os::task::Priority::MEDIUM)));
 }
 
-void terminal::register_cmd(const std::string& name, const std::function<void(const std::vector<std::string>& args)>& func, const std::string& help) {
-    BSP_ASSERT(_inited);
+void terminal::register_cmd(std::string_view name, const std::function<void(const std::vector<std::string> &args)> &func, std::string_view help) {
+    BSP_ASSERT(_inited && !bsp_sys_in_isr());
+    BSP_ASSERT(!name.empty() && name.size() < MAX_CMD_NAME_LEN && help.size() < MAX_CMD_HELP_LEN && func);
     vTaskSuspendAll();
-    BSP_ASSERT(cmd.emplace(name, _cmd { func, help }).second);
+    bool duplicate = false;
+    for (size_t idx = 0; idx < cmd_count; ++idx) {
+        if (name == cmds[idx].name) {
+            duplicate = true;
+            break;
+        }
+    }
+    const bool ok = !duplicate && cmd_count < MAX_COMMANDS;
+    if (ok) {
+        auto &entry = cmds[cmd_count];
+        std::memcpy(entry.name, name.data(), name.size());
+        entry.name[name.size()] = '\0';
+        if (!help.empty()) std::memcpy(entry.help, help.data(), help.size());
+        entry.help[help.size()] = '\0';
+        entry.func = func;
+        ++cmd_count;
+    }
     (void) xTaskResumeAll();
+    BSP_ASSERT(ok);
 }

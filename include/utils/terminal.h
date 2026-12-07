@@ -35,10 +35,12 @@
 
 #define TERMINAL_SEND(val, sz) terminal::send(reinterpret_cast<const uint8_t *>(val), sz)
 #define TERMINAL_INFO(str, args...) terminal::info(str, ##args)
-#define TERMINAL_ERROR(str, args...) terminal::info(TERMINAL_COLOR_RED str, ##args)
-#define TERMINAL_ERROR_BLOD(str, args...) terminal::info(ANSI_BOLD_ON TERMINAL_COLOR_RED str ANSI_BOLD_OFF, ##args)
+#define TERMINAL_ERROR(str, args...) terminal::info(TERMINAL_COLOR_RED str TERMINAL_COLOR_DEFAULT, ##args)
+#define TERMINAL_ERROR_BOLD(str, args...) terminal::info(ANSI_BOLD_ON TERMINAL_COLOR_RED str TERMINAL_COLOR_DEFAULT ANSI_BOLD_OFF, ##args)
+#define TERMINAL_ERROR_BLOD(str, args...) TERMINAL_ERROR_BOLD(str, ##args)
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <functional>
 
@@ -48,7 +50,7 @@ namespace terminal {
     void send(const uint8_t *data, size_t len);
     void info(const char *fmt, ...);
     // Task-only initialization registration; entries remain alive until reset.
-    void register_cmd(const std::string &name, const std::function<void(const std::vector<std::string> &argv)> &func, const std::string &help = "");
+    void register_cmd(std::string_view name, const std::function<void(const std::vector<std::string> &argv)> &func, std::string_view help = "");
     bool running();
     // True only for explicit Ctrl-C, so a command can distinguish detaching from cancelling.
     bool cancelled();

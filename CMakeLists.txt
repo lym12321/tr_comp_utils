@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(utils VERSION 0.0.1 LANGUAGES C CXX ASM)
 
-file(GLOB_RECURSE SOURCES
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc"
 )

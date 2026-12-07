@@ -2,6 +2,7 @@
 
 #include "bsp/bsp.h"
 #include "bsp/flash.h"
+#include "bsp/sys.h"
 #include "log_record.h"
 #include "FreeRTOS.h"
 
@@ -294,6 +295,7 @@ bsp_status_t read_blocks(void* ctx, uint32_t lba, uint8_t* dst, size_t blocks) {
 }
 
 const bsp_usb_disk_t* logger::prepare_log_disk() {
+    if (bsp_sys_in_isr()) return nullptr;
     static bsp_usb_disk_t disk{};
     if (disk.block_count) return &disk;
     disk = {disk_blocks, read_blocks, nullptr};
@@ -305,16 +307,17 @@ const bsp_usb_disk_t* logger::prepare_log_disk() {
     log->source_size = size;
     log->text_size = columns.size();
     log->checkpoints[log->count++] = {0, log->text_size};
+    constexpr uint32_t max_text_size = clusters * block_size;
     uint32_t pos = 0;
     while (pos < size) {
         const uint32_t begin = pos;
-        if (!log->next(pos)) {
+        if (!log->next(pos) || log->line_len > max_text_size - log->text_size) {
             log->~export_t();
             vPortFree(log);
             return &disk;
         }
         log->text_size += log->line_len;
-        if (pos < size && begin / stride != pos / stride) {
+        if (pos < size && begin / stride != pos / stride && log->count < std::size(log->checkpoints)) {
             log->checkpoints[log->count++] = {pos, log->text_size};
         }
     }
